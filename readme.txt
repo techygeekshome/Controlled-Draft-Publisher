@@ -5,7 +5,7 @@ Tags: drafts, scheduler, publish automation, content workflow, cron
 Requires at least: 5.0
 Tested up to: 7.0.2
 Requires PHP: 8.0
-Stable tag: 1.7.6
+Stable tag: 1.7.7
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -71,6 +71,11 @@ The dashboard's "Next Up" panel lists the next few drafts in the order they'll a
 3. Settings: select post types, intervals, publishing window, and email alerts.
 
 == Changelog ==
+
+= 1.7.7 =
+* Fixed: posts published by the plugin could go live carrying an old date instead of the date they were published, so they appeared part way down the blog. WordPress only moves a draft's date forward when that draft has never had a date of its own, which leaves out anything that was scheduled and then put back to draft, reverted from published, or imported. The plugin now stamps the publish date itself.
+* New setting: Publish Date. On by default. Untick it if you would rather keep whatever date is already on the draft.
+* Thanks to @gamark on the support forum for spotting it and for the patch.
 
 = 1.7.6 =
 * New setting: Gap Between Posts (seconds). When Posts Per Run is more than 1, the first post publishes straight away and the rest are spaced out by the gap you set, instead of all going live in the same second. Set it to 0, the default, to keep the old behaviour.
