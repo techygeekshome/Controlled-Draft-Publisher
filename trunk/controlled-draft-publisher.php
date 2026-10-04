@@ -3,7 +3,7 @@
 /**
  * Plugin Name: Controlled Draft Publisher
  * Description: Publishes draft posts on a configurable interval per post type, with a "Next Up" dashboard preview, a per-post auto-publish exclude option, optional publishing-window/weekend restrictions, email alerts, and logging.
- * Version: 1.7.4
+ * Version: 1.7.5
  * Requires at least: 5.0
  * Tested up to: 7.0.2
  * Requires PHP: 8.0
@@ -529,6 +529,12 @@ if ( ! function_exists( 'tghhub_render_landing_page' ) ) {
                 'name'        => __( 'SoundGeek', 'controlled-draft-publisher' ),
                 'description' => __( 'Clean up a recording: background noise, mains hum and levels, on your own machine.', 'controlled-draft-publisher' ),
                 'url'         => 'https://techygeekshome.info/soundgeek/',
+                'cta'         => __( 'View / Download', 'controlled-draft-publisher' ),
+            ),
+            array(
+                'name'        => __( 'LingoGeek', 'controlled-draft-publisher' ),
+                'description' => __( 'Translate Word documents, PDFs and subtitle files offline, keeping the layout.', 'controlled-draft-publisher' ),
+                'url'         => 'https://techygeekshome.info/lingogeek/',
                 'cta'         => __( 'View / Download', 'controlled-draft-publisher' ),
             ),
             array(
