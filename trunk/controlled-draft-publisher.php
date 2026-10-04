@@ -3,7 +3,7 @@
 /**
  * Plugin Name: Controlled Draft Publisher
  * Description: Publishes draft posts on a configurable interval per post type, with a "Next Up" dashboard preview, a per-post auto-publish exclude option, optional publishing-window/weekend restrictions, email alerts, and logging.
- * Version: 1.7.5
+ * Version: 1.7.6
  * Requires at least: 5.0
  * Tested up to: 7.0.2
  * Requires PHP: 8.0
@@ -44,6 +44,29 @@ register_deactivation_hook( __FILE__, 'cdp_deactivate' );
 
 function cdp_deactivate() {
     wp_clear_scheduled_hook( 'cdp_publish_event' );
+    cdp_clear_queued_publishes();
+}
+
+/**
+ * Cancels any staggered publishes that have not fired yet and clears the
+ * queued marker from the posts, so deactivating never leaves a draft stuck
+ * out of the queue.
+ */
+function cdp_clear_queued_publishes() {
+    wp_clear_scheduled_hook( 'cdp_publish_one' );
+
+    $queued = get_posts( [
+        'fields'         => 'ids',
+        'post_type'      => 'any',
+        'post_status'    => 'draft',
+        'posts_per_page' => -1,
+        'meta_key'       => '_cdp_publish_queued',
+        'suppress_filters' => false,
+    ] );
+
+    foreach ( $queued as $id ) {
+        delete_post_meta( $id, '_cdp_publish_queued' );
+    }
 }
 
 function cdp_activate() {
@@ -52,6 +75,7 @@ function cdp_activate() {
     add_option( 'cdp_logging', true );
     add_option( 'cdp_log', [], '', 'no' );
     add_option( 'cdp_posts_per_run', 1 );
+    add_option( 'cdp_gap_seconds', 0 );
     add_option( 'cdp_categories', [] );
     add_option( 'cdp_post_type_intervals', [] );
     add_option( 'cdp_post_type_last_run', [] );
@@ -200,8 +224,15 @@ function cdp_build_queue_query_args( $types, $categories, $posts_per_page ) {
         'orderby'        => 'date',
         'order'          => 'ASC',
         'meta_query'     => [
+            'relation' => 'AND',
             [
                 'key'     => '_cdp_exclude',
+                'compare' => 'NOT EXISTS',
+            ],
+            [
+                // A post already waiting on a staggered publish must not be
+                // picked up a second time by the next tick.
+                'key'     => '_cdp_publish_queued',
                 'compare' => 'NOT EXISTS',
             ],
         ],
@@ -251,7 +282,49 @@ function cdp_get_next_up( $limit = 5 ) {
 
 add_action( 'cdp_publish_event', 'cdp_publish_tick' );
 
+/**
+ * Safety net for staggered publishes.
+ *
+ * A post is marked as queued when its publish is scheduled. If that cron event
+ * never fires, because the site went quiet or cron was disabled, the marker
+ * would keep the post out of the queue for good. Anything whose slot passed
+ * more than an hour ago and which no longer has a cron event waiting gets its
+ * marker cleared so it returns to the front of the queue.
+ */
+function cdp_release_stale_queued() {
+    $queued = get_posts( [
+        'fields'           => 'ids',
+        'post_type'        => 'any',
+        'post_status'      => 'draft',
+        'posts_per_page'   => 50,
+        'meta_key'         => '_cdp_publish_queued',
+        'suppress_filters' => false,
+    ] );
+
+    if ( empty( $queued ) ) {
+        return;
+    }
+
+    $cutoff = time() - HOUR_IN_SECONDS;
+
+    foreach ( $queued as $id ) {
+        $when = intval( get_post_meta( $id, '_cdp_publish_queued', true ) );
+
+        if ( $when > $cutoff ) {
+            continue;
+        }
+
+        if ( wp_next_scheduled( 'cdp_publish_one', [ intval( $id ) ] ) ) {
+            continue;
+        }
+
+        delete_post_meta( $id, '_cdp_publish_queued' );
+    }
+}
+
 function cdp_publish_tick() {
+    cdp_release_stale_queued();
+
     if ( cdp_is_outside_window() ) {
         return;
     }
@@ -286,52 +359,120 @@ function cdp_publish_tick() {
     }
 }
 
+/**
+ * Publishes a single draft by ID and writes the log entry.
+ *
+ * Returns the log entry on success, or a WP_Error on failure. Shared by the
+ * normal run and by the staggered publishes so both behave identically.
+ */
+function cdp_publish_one_post( $id ) {
+    $result = wp_update_post( [ 'ID' => $id, 'post_status' => 'publish' ], true );
+
+    if ( is_wp_error( $result ) ) {
+        set_transient( 'cdp_last_publish_error', $result->get_error_message(), 300 );
+        return $result;
+    }
+
+    $entry = [
+        'id'    => $id,
+        'time'  => date_i18n( 'Y-m-d H:i:s', current_time( 'timestamp' ) ),
+        'title' => get_the_title( $id ),
+        'url'   => get_permalink( $id ),
+        'type'  => get_post_type( $id )
+    ];
+
+    if ( get_option( 'cdp_logging' ) ) {
+        $log = get_option( 'cdp_log', [] );
+        $log[] = $entry;
+        $max_log = 1000;
+        if ( count( $log ) > $max_log ) $log = array_slice( $log, -$max_log );
+        update_option( 'cdp_log', $log, false );
+    }
+
+    return $entry;
+}
+
+/**
+ * Fires for each staggered publish scheduled by cdp_publish_draft().
+ *
+ * Deliberately re-checks the post before publishing: between being queued and
+ * this event firing the post may have been published by hand, deleted, moved
+ * to the bin, or flagged as excluded.
+ */
+add_action( 'cdp_publish_one', 'cdp_publish_queued_post' );
+
+function cdp_publish_queued_post( $id ) {
+    $id = intval( $id );
+    delete_post_meta( $id, '_cdp_publish_queued' );
+
+    $post = get_post( $id );
+    if ( ! $post || 'draft' !== $post->post_status ) {
+        return;
+    }
+
+    if ( get_post_meta( $id, '_cdp_exclude', true ) ) {
+        return;
+    }
+
+    cdp_publish_one_post( $id );
+}
+
 function cdp_publish_draft( $forced_type = null ) {
     $types = $forced_type ? [ $forced_type ] : get_option( 'cdp_post_types', [ 'post' ] );
     $posts_per_run = max( 1, intval( get_option( 'cdp_posts_per_run', 1 ) ) );
+    $gap = max( 0, intval( get_option( 'cdp_gap_seconds', 0 ) ) );
     $categories = get_option( 'cdp_categories', [] );
 
     $query_args = cdp_build_queue_query_args( $types, $categories, $posts_per_run );
 
     $query = new WP_Query( $query_args );
     $published = [];
+    $queued = [];
     $errors = [];
 
     if ( ! empty( $query->posts ) ) {
-        foreach ( $query->posts as $id ) {
-            $result = wp_update_post( [ 'ID' => $id, 'post_status' => 'publish' ], true );
-            if ( ! is_wp_error( $result ) ) {
-                $entry = [
-                    'id'    => $id,
-                    'time'  => date_i18n( 'Y-m-d H:i:s', current_time( 'timestamp' ) ),
-                    'title' => get_the_title( $id ),
-                    'url'   => get_permalink( $id ),
-                    'type'  => get_post_type( $id )
-                ];
-                $published[] = $entry;
+        $position = 0;
 
-                if ( get_option( 'cdp_logging' ) ) {
-                    $log = get_option( 'cdp_log', [] );
-                    $log[] = $entry;
-                    $max_log = 1000;
-                    if ( count( $log ) > $max_log ) $log = array_slice( $log, -$max_log );
-                    update_option( 'cdp_log', $log, false );
+        foreach ( $query->posts as $id ) {
+            // The first post of a run always goes out immediately. Everything
+            // after it is spaced by the gap, if one is set.
+            if ( $gap > 0 && $position > 0 ) {
+                $when = time() + ( $position * $gap );
+                $scheduled = wp_schedule_single_event( $when, 'cdp_publish_one', [ intval( $id ) ] );
+
+                if ( false !== $scheduled ) {
+                    update_post_meta( $id, '_cdp_publish_queued', $when );
+                    $queued[] = [
+                        'id'    => $id,
+                        'title' => get_the_title( $id ),
+                        'when'  => $when,
+                    ];
+                    $position++;
+                    continue;
                 }
+                // If scheduling failed, fall through and publish it now rather
+                // than silently dropping the post.
+            }
+
+            $entry = cdp_publish_one_post( $id );
+
+            if ( is_wp_error( $entry ) ) {
+                $errors[] = $entry->get_error_message();
             } else {
-                $errors[] = $result->get_error_message();
-                set_transient( 'cdp_last_publish_error', $result->get_error_message(), 300 );
+                $published[] = $entry;
+                $position++;
             }
         }
         wp_reset_postdata();
     }
 
     if ( get_option( 'cdp_email_notify', false ) ) {
-        cdp_send_notification_email( $published, $errors );
+        cdp_send_notification_email( $published, $errors, $queued );
     }
 }
 
-function cdp_send_notification_email( $published, $errors ) {
-    if ( empty( $published ) && empty( $errors ) ) {
+function cdp_send_notification_email( $published, $errors, $queued = [] ) {
+    if ( empty( $published ) && empty( $errors ) && empty( $queued ) ) {
         return;
     }
 
@@ -349,6 +490,17 @@ function cdp_send_notification_email( $published, $errors ) {
         foreach ( $published as $entry ) {
             $lines[] = '- ' . $entry['title'] . ' (' . $entry['url'] . ')';
         }
+    }
+
+    if ( ! empty( $queued ) ) {
+        $lines[] = '';
+        /* translators: %d is the number of posts queued to publish shortly after */
+        $lines[] = sprintf( _n( '%d more post is queued and will publish shortly:', '%d more posts are queued and will publish shortly:', count( $queued ), 'controlled-draft-publisher' ), count( $queued ) );
+        foreach ( $queued as $entry ) {
+            $lines[] = '- ' . $entry['title'] . ' (' . date_i18n( get_option( 'time_format' ), $entry['when'] + ( get_option( 'gmt_offset' ) * HOUR_IN_SECONDS ) ) . ')';
+        }
+        $lines[] = '';
+        $lines[] = esc_html__( 'Queued posts are not emailed individually. They appear in the log once published.', 'controlled-draft-publisher' );
     }
 
     if ( ! empty( $errors ) ) {
@@ -762,6 +914,11 @@ function cdp_dashboard_page() {
     /* translators: %d is the number of minutes */
     echo '<p><strong>' . esc_html__( 'Default Interval:', 'controlled-draft-publisher' ) . '</strong> ' . sprintf( esc_html__( 'Every %d minutes', 'controlled-draft-publisher' ), intval( $interval ) ) . '</p>';
     echo '<p><strong>' . esc_html__( 'Posts Per Run:', 'controlled-draft-publisher' ) . '</strong> ' . esc_html( $posts_per_run ) . '</p>';
+    $gap_seconds = intval( get_option( 'cdp_gap_seconds', 0 ) );
+    if ( $gap_seconds > 0 && intval( $posts_per_run ) > 1 ) {
+        /* translators: %d is the number of seconds between posts */
+        echo '<p><strong>' . esc_html__( 'Gap Between Posts:', 'controlled-draft-publisher' ) . '</strong> ' . esc_html( sprintf( _n( '%d second', '%d seconds', $gap_seconds, 'controlled-draft-publisher' ), $gap_seconds ) ) . '</p>';
+    }
     echo '<p><strong>' . esc_html__( 'Selected Post Types:', 'controlled-draft-publisher' ) . '</strong> ' . esc_html( implode( ', ', (array) $post_types_selected ) ?: 'None' ) . '</p>';
     echo '<p><strong>' . esc_html__( 'Selected Categories:', 'controlled-draft-publisher' ) . '</strong> ' . esc_html( implode( ', ', $category_names ) ?: 'None' ) . '</p>';
     echo '<p><strong>' . esc_html__( 'Publishing Window:', 'controlled-draft-publisher' ) . '</strong> ' . ( $window_enabled
@@ -996,6 +1153,10 @@ function cdp_settings_page() {
         $new_posts_per_run = isset( $_POST['cdp_posts_per_run'] ) ? max( 1, absint( wp_unslash( $_POST['cdp_posts_per_run'] ) ) ) : 1;
         update_option( 'cdp_posts_per_run', $new_posts_per_run );
 
+        // 0 means off. Capped at 3600 so a typo cannot queue a publish days out.
+        $new_gap = isset( $_POST['cdp_gap_seconds'] ) ? min( 3600, absint( wp_unslash( $_POST['cdp_gap_seconds'] ) ) ) : 0;
+        update_option( 'cdp_gap_seconds', $new_gap );
+
         $raw_categories = filter_input( INPUT_POST, 'cdp_categories', FILTER_DEFAULT, FILTER_REQUIRE_ARRAY );
         if ( $raw_categories === null ) {
             $categories_clean = [];
@@ -1051,6 +1212,7 @@ function cdp_settings_page() {
     $post_types = get_post_types( [ 'public' => true ], 'names' );
     $selected_types = get_option( 'cdp_post_types', [ 'post' ] );
     $posts_per_run = intval( get_option( 'cdp_posts_per_run', 1 ) );
+    $gap_seconds = intval( get_option( 'cdp_gap_seconds', 0 ) );
     $selected_categories = get_option( 'cdp_categories', [] );
     $categories = get_categories( [ 'hide_empty' => false ] );
     $logging = get_option( 'cdp_logging', true );
@@ -1067,6 +1229,7 @@ function cdp_settings_page() {
     echo '<table class="form-table">';
     echo '<tr><th scope="row">' . esc_html__( 'Default Interval (minutes)', 'controlled-draft-publisher' ) . '</th><td><input type="number" name="cdp_interval" value="' . esc_attr( $interval ) . '" min="1" /><p class="description">' . esc_html__( 'Used for any selected post type without its own override below.', 'controlled-draft-publisher' ) . '</p></td></tr>';
     echo '<tr><th scope="row">' . esc_html__( 'Posts Per Run', 'controlled-draft-publisher' ) . '</th><td><input type="number" name="cdp_posts_per_run" value="' . esc_attr( $posts_per_run ) . '" min="1" /></td></tr>';
+    echo '<tr><th scope="row">' . esc_html__( 'Gap Between Posts (seconds)', 'controlled-draft-publisher' ) . '</th><td><input type="number" name="cdp_gap_seconds" value="' . esc_attr( $gap_seconds ) . '" min="0" max="3600" /><p class="description">' . esc_html__( 'Only applies when Posts Per Run is more than 1. The first post of a run publishes straight away and the rest are spaced out by this many seconds. 0 publishes them all at once.', 'controlled-draft-publisher' ) . '</p><p class="description">' . esc_html__( 'WordPress cron only runs when someone visits the site, so the gap is a minimum rather than a guarantee. On a quiet site set up a real server cron for accurate spacing.', 'controlled-draft-publisher' ) . '</p></td></tr>';
     echo '<tr><th scope="row">' . esc_html__( 'Post Types', 'controlled-draft-publisher' ) . '</th><td>';
     foreach ( $post_types as $type ) {
         $checked = in_array( $type, (array) $selected_types, true ) ? 'checked' : '';

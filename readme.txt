@@ -5,7 +5,7 @@ Tags: drafts, scheduler, publish automation, content workflow, cron
 Requires at least: 5.0
 Tested up to: 7.0.2
 Requires PHP: 8.0
-Stable tag: 1.7.5
+Stable tag: 1.7.6
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -16,6 +16,7 @@ Publishes draft posts automatically on a schedule. Includes per-post-type interv
 
 **Features:**
 - Publish drafts at a configurable interval, globally or per post type.
+- Optional gap between posts, so a run of several drafts is spaced out instead of going live in the same second.
 - Optional publishing window and weekend skip, so drafts never go out overnight or on weekends unless you want them to.
 - Optional email alert when a draft is published or when a publish attempt fails.
 - Simple start/stop controls and manual publish button.
@@ -32,6 +33,11 @@ Publishes draft posts automatically on a schedule. Includes per-post-type interv
 4. Use the TGH → Draft Publisher dashboard to start/stop the scheduler or manually publish drafts.
 
 == Frequently Asked Questions ==
+
+= Is the gap between posts exact? =
+
+It is a minimum, not a guarantee. WordPress cron only runs when someone visits the site, so on a quiet site a 10 second gap can end up longer. If you need accurate spacing, disable WP cron and set up a real server cron instead.
+
 = Can I control which post types are published? =
 Yes, you can select one or more post types in the plugin settings, and optionally give each one its own interval.
 
@@ -65,6 +71,13 @@ The dashboard's "Next Up" panel lists the next few drafts in the order they'll a
 3. Settings: select post types, intervals, publishing window, and email alerts.
 
 == Changelog ==
+
+= 1.7.6 =
+* New setting: Gap Between Posts (seconds). When Posts Per Run is more than 1, the first post publishes straight away and the rest are spaced out by the gap you set, instead of all going live in the same second. Set it to 0, the default, to keep the old behaviour.
+* Queued posts are held out of the queue until they publish, so a tick cannot pick the same draft up twice.
+* Queued posts are re-checked before they publish, so one that was published by hand, binned or excluded in the meantime is left alone.
+* Stale queue markers are cleared automatically if a scheduled publish never fires, so a draft can never get stuck out of the queue.
+* Thanks to @gamark on the support forum for the suggestion.
 
 = 1.7.4 =
 * Added AuthGeek, ShortGeek and SoundGeek to the TechyGeeksHome panel on the plugin's settings screen.
